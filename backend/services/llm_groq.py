@@ -25,6 +25,7 @@ import httpx
 from config import settings
 
 import services.groq_models as _modelos
+from services import llm_client
 from services.llm_keys import clave_groq
 
 logger = logging.getLogger(__name__)
@@ -468,7 +469,10 @@ Transcripción:
     async def _post(
         self, client: httpx.AsyncClient, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
-        response = await client.post(self.BASE_URL, json=payload, headers=self.headers)
+        # El `client` entrante se ignora: llm_client crea su propia conexión y
+        # maneja el failover DeepInfra → Groq de forma transparente. Se mantiene
+        # la firma para no cambiar la cadena de llamadas interna.
+        response = await llm_client.chat_completion(payload, self.tenant_id, timeout=120.0)
         response.raise_for_status()
         return response.json()
 
@@ -478,53 +482,53 @@ Transcripción:
         fallback: Dict[str, Any],
         max_attempts: int = 3,
     ) -> Dict[str, Any]:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            for attempt in range(max_attempts):
-                try:
-                    response = await client.post(
-                        self.BASE_URL, json=payload, headers=self.headers
+        for attempt in range(max_attempts):
+            try:
+                response = await llm_client.chat_completion(payload, self.tenant_id, timeout=120.0)
+                if response.status_code == 429 and attempt < max_attempts - 1:
+                    wait_seconds = self._parse_retry_after(response.text, attempt)
+                    logger.info(
+                        "LLM 429: durmiendo %ss antes de reintentar (intento %s)",
+                        wait_seconds,
+                        attempt + 1,
                     )
-                    if response.status_code == 429 and attempt < max_attempts - 1:
-                        wait_seconds = self._parse_retry_after(response.text, attempt)
-                        logger.info(
-                            "Groq 429: durmiendo %ss antes de reintentar (intento %s)",
-                            wait_seconds,
-                            attempt + 1,
-                        )
-                        await asyncio.sleep(wait_seconds)
-                        continue
-                    response.raise_for_status()
-                    body = response.json()
-                    raw = body["choices"][0]["message"]["content"]
-                    # Métrica de costo: tokens consumidos por llamada
-                    usage = body.get("usage") or {}
-                    if usage:
-                        logger.info(
-                            "GROQ_TOKENS_USED model=%s prompt=%s completion=%s total=%s",
-                            self.MODEL,
-                            usage.get("prompt_tokens"),
-                            usage.get("completion_tokens"),
-                            usage.get("total_tokens"),
-                        )
-                    parsed = json.loads(raw)
-                    if not isinstance(parsed, dict):
-                        return fallback
-                    return parsed
-                except httpx.HTTPStatusError as exc:
-                    logger.warning(
-                        "Groq HTTP %s: %s",
-                        exc.response.status_code,
-                        exc.response.text[:300],
+                    await asyncio.sleep(wait_seconds)
+                    continue
+                response.raise_for_status()
+                body = response.json()
+                raw = body["choices"][0]["message"]["content"]
+                # Métrica de costo: tokens consumidos por llamada
+                usage = body.get("usage") or {}
+                if usage:
+                    logger.info(
+                        "LLM_TOKENS_USED model=%s prompt=%s completion=%s total=%s",
+                        self.MODEL,
+                        usage.get("prompt_tokens"),
+                        usage.get("completion_tokens"),
+                        usage.get("total_tokens"),
                     )
-                    if attempt == max_attempts - 1:
-                        return fallback
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    logger.exception("Groq devolvió JSON inválido")
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
                     return fallback
-                except Exception:
-                    logger.exception("Error inesperado llamando a Groq")
-                    if attempt == max_attempts - 1:
-                        return fallback
+                return parsed
+            except httpx.HTTPStatusError as exc:
+                logger.warning(
+                    "LLM HTTP %s: %s",
+                    exc.response.status_code,
+                    exc.response.text[:300],
+                )
+                if attempt == max_attempts - 1:
+                    return fallback
+            except (json.JSONDecodeError, KeyError, IndexError):
+                logger.exception("LLM devolvió JSON inválido")
+                return fallback
+            except llm_client.LLMSinClaveError:
+                logger.warning("LLM sin claves configuradas — devolviendo fallback.")
+                return fallback
+            except Exception:
+                logger.exception("Error inesperado llamando al LLM")
+                if attempt == max_attempts - 1:
+                    return fallback
         return fallback
 
     @staticmethod

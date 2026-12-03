@@ -47,9 +47,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ask", tags=["Ask Acten (RAG)"])
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+from services import llm_client
 from services.groq_models import MODELO_PRINCIPAL, MODELO_RAPIDO
-from services.llm_keys import clave_groq
+from services.llm_keys import clave_deepinfra, clave_groq
 
 GROQ_MODEL = MODELO_PRINCIPAL
 
@@ -518,7 +518,7 @@ async def _llm_analyze_query(
     q: str,
     project_names: list[str],
     prior_turns: Optional[list] = None,
-    api_key: str = "",
+    tenant_id: Optional[int] = None,
 ) -> dict:
     """ETAPA DE COMPRENSIÓN DE QUERY (query understanding).
 
@@ -540,7 +540,7 @@ async def _llm_analyze_query(
 
     Fail-safe: ante cualquier error/timeout devuelve {} y el pipeline
     sigue con las heurísticas existentes. Cero riesgo de regresión."""
-    if not api_key or not q or len(q) < 8:
+    if not tenant_id or not q or len(q) < 8:
         return {}
     projs = ", ".join(project_names[:15]) if project_names else "—"
     # Contexto conversacional: si la pregunta es un SEGUIMIENTO ambiguo
@@ -599,39 +599,34 @@ async def _llm_analyze_query(
         "max_tokens": 400,
         "response_format": {"type": "json_object"},
     }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.post(GROQ_URL, json=body, headers=headers)
-            r.raise_for_status()
-            content = r.json()["choices"][0]["message"]["content"]
-            data = _json_lib.loads(content)
-            if not isinstance(data, dict):
-                return {}
-            # Sanitizar: solo strings, caps defensivos.
-            out = {
-                "entities": [
-                    str(e).strip() for e in (data.get("entities") or [])
-                    if isinstance(e, (str, int)) and len(str(e).strip()) >= 3
-                ][:6],
-                # min 4 chars: descarta pronombres/deícticos que el modelo
-                # a veces copia de la pregunta ('eso', 'ahí', 'él') — con
-                # ILIKE matchean todo y son puro ruido.
-                "search_terms": [
-                    str(t).strip() for t in (data.get("search_terms") or [])
-                    if isinstance(t, (str, int)) and 4 <= len(str(t).strip()) <= 40
-                    and str(t).strip().lower() not in (
-                        "eso", "esa", "este", "esta", "aquello", "ello",
-                        "ahí", "alli", "allí", "quedó", "quedo", "dijo",
-                        "hablo", "habló", "mencionó", "menciono",
-                    )
-                ][:10],
-                "reformulated_query": str(data.get("reformulated_query") or "").strip()[:300],
-            }
-            return out
+        r = await llm_client.chat_completion(body, tenant_id, timeout=8.0)
+        r.raise_for_status()
+        content = r.json()["choices"][0]["message"]["content"]
+        data = _json_lib.loads(content)
+        if not isinstance(data, dict):
+            return {}
+        # Sanitizar: solo strings, caps defensivos.
+        out = {
+            "entities": [
+                str(e).strip() for e in (data.get("entities") or [])
+                if isinstance(e, (str, int)) and len(str(e).strip()) >= 3
+            ][:6],
+            # min 4 chars: descarta pronombres/deícticos que el modelo
+            # a veces copia de la pregunta ('eso', 'ahí', 'él') — con
+            # ILIKE matchean todo y son puro ruido.
+            "search_terms": [
+                str(t).strip() for t in (data.get("search_terms") or [])
+                if isinstance(t, (str, int)) and 4 <= len(str(t).strip()) <= 40
+                and str(t).strip().lower() not in (
+                    "eso", "esa", "este", "esta", "aquello", "ello",
+                    "ahí", "alli", "allí", "quedó", "quedo", "dijo",
+                    "hablo", "habló", "mencionó", "menciono",
+                )
+            ][:10],
+            "reformulated_query": str(data.get("reformulated_query") or "").strip()[:300],
+        }
+        return out
     except Exception as exc:  # noqa: BLE001 — fail-safe deliberado
         logger.warning("ask: query-analyzer falló (%s) — sigo sin él", exc)
         return {}
@@ -2115,11 +2110,11 @@ async def ask(
 ):
     if not settings.openai_api_key:
         raise HTTPException(503, "OPENAI_API_KEY no configurada (necesaria para embeddings).")
-    if not clave_groq(tenant.id):
+    if not (clave_deepinfra(tenant.id) or clave_groq(tenant.id)):
         raise HTTPException(
             503,
-            "Sin llave de Groq. Un administrador la pone en "
-            "Configuración → Integraciones → Motor de IA.",
+            "Sin llave de IA. Un administrador la pone en "
+            "Configuración → Integraciones → Motor de IA (DeepInfra o Groq).",
         )
 
     q = (payload.question or "").strip()
@@ -2161,7 +2156,7 @@ async def ask(
             tenant_id=tenant.id,
         ),
         _llm_analyze_query(q, _proj_names, prior_turns=payload.prior_turns,
-                           api_key=clave_groq(tenant.id)),
+                           tenant_id=tenant.id),
     )
     llm_entities: list[str] = (query_analysis or {}).get("entities") or []
     llm_search_terms: list[str] = (query_analysis or {}).get("search_terms") or []
@@ -3377,27 +3372,25 @@ async def ask(
         ],
         "temperature": 0.1,  # Bajamos temperatura para reducir confabulación.
         "max_tokens": _max_tokens,
-        # Modo JSON nativo de Groq (compat con OpenAI). Si Groq no soporta
+        # Modo JSON nativo (compat con OpenAI). Si el proveedor no soporta
         # response_format en esta versión del modelo, se ignora silently
         # y validamos parseando manualmente.
         "response_format": {"type": "json_object"},
     }
-    headers = {
-        "Authorization": f"Bearer {clave_groq(tenant.id)}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        r = await client.post(GROQ_URL, json=payload_llm, headers=headers)
-        r.raise_for_status()
-        body = r.json()
-        usage = body.get("usage") or {}
-        if usage:
-            logger.info(
-                "GROQ_TOKENS_USED model=%s prompt=%s completion=%s total=%s [/api/ask]",
-                GROQ_MODEL, usage.get("prompt_tokens"),
-                usage.get("completion_tokens"), usage.get("total_tokens"),
-            )
-        raw_answer = body["choices"][0]["message"]["content"].strip()
+    try:
+        r = await llm_client.chat_completion(payload_llm, tenant.id, timeout=60.0)
+    except llm_client.LLMSinClaveError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    r.raise_for_status()
+    body = r.json()
+    usage = body.get("usage") or {}
+    if usage:
+        logger.info(
+            "LLM_TOKENS_USED model=%s prompt=%s completion=%s total=%s [/api/ask]",
+            GROQ_MODEL, usage.get("prompt_tokens"),
+            usage.get("completion_tokens"), usage.get("total_tokens"),
+        )
+    raw_answer = body["choices"][0]["message"]["content"].strip()
 
     structured: Optional[StructuredAnswer] = None
     answer_md = raw_answer
@@ -3672,10 +3665,10 @@ async def extract_image(
       · El texto devuelto se trunca a 4000 chars (antes de inyectar al
         prompt) — suficiente para el caso de uso, evita explotar tokens.
     """
-    if not clave_groq(tenant.id):
+    if not (clave_deepinfra(tenant.id) or clave_groq(tenant.id)):
         raise HTTPException(
             503,
-            "Sin llave de Groq (necesaria para leer imágenes). Un administrador "
+            "Sin llave de IA (necesaria para leer imágenes). Un administrador "
             "la pone en Configuración → Integraciones → Motor de IA.",
         )
 
@@ -3718,22 +3711,19 @@ async def extract_image(
         "temperature": 0.1,
         "max_tokens": 1500,
     }
-    headers = {
-        "Authorization": f"Bearer {clave_groq(tenant.id)}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        try:
-            r = await client.post(GROQ_URL, json=payload_llm, headers=headers)
-            r.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            logger.warning("ask/extract-image: Groq vision falló: %s — %s",
-                           exc.response.status_code, exc.response.text[:300])
-            raise HTTPException(502, "El modelo de visión no pudo procesar la imagen.") from exc
+    try:
+        r = await llm_client.chat_completion(payload_llm, tenant.id, timeout=60.0)
+        r.raise_for_status()
+    except llm_client.LLMSinClaveError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        logger.warning("ask/extract-image: modelo de visión falló: %s — %s",
+                       exc.response.status_code, exc.response.text[:300])
+        raise HTTPException(502, "El modelo de visión no pudo procesar la imagen.") from exc
 
-        body = r.json()
-        text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
-        text = text.strip()
+    body = r.json()
+    text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+    text = text.strip()
 
     return ExtractImageResponse(text=text, chars=len(text))
 

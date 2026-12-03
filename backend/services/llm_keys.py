@@ -35,8 +35,13 @@ from services.cifrado import cifrar, descifrar, enmascarar
 logger = logging.getLogger(__name__)
 
 # Nombre de la fila en `integrationsetting` (per-tenant: user_id IS NULL).
+#
+# Orden importa: lo que se devuelve en GET /api/v1/ai/proveedores lo pinta
+# así. DeepInfra va primero porque es el proveedor principal (DeepInfra
+# atiende; Groq queda como respaldo si DeepInfra falla).
 PROVEEDORES = {
-    "groq": {"clave": "groq", "etiqueta": "Groq"},
+    "deepinfra": {"clave": "deepinfra", "etiqueta": "DeepInfra (principal)"},
+    "groq": {"clave": "groq", "etiqueta": "Groq (respaldo)"},
 }
 
 # La llave se pide en cada llamada al LLM. Sin caché eso es una consulta
@@ -92,6 +97,10 @@ def clave(proveedor: str, tenant_id: Optional[int] = None) -> str:
 
 def clave_groq(tenant_id: Optional[int] = None) -> str:
     return clave("groq", tenant_id)
+
+
+def clave_deepinfra(tenant_id: Optional[int] = None) -> str:
+    return clave("deepinfra", tenant_id)
 
 
 def guardar(db: Session, tenant_id: int, proveedor: str, api_key: str) -> dict:
