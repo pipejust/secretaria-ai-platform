@@ -10,7 +10,8 @@ import httpx
 from config import settings
 
 import services.groq_models as _modelos
-from services.llm_keys import clave_groq
+from services import llm_client
+from services.llm_keys import clave_deepinfra, clave_groq
 
 logger = logging.getLogger(__name__)
 
@@ -407,19 +408,18 @@ class OpenAIService:
         self, client: httpx.AsyncClient, prompt: str,
         tenant_id: Optional[int] = None,
     ) -> Optional[dict]:
-        """Fallback de extracción de tareas usando Groq (API compatible
-        OpenAI) cuando OpenAI está caído / rate-limited. Devuelve el dict
-        con 'action_items' o None si Groq tampoco responde.
+        """Fallback de extracción de tareas usando el motor de IA propio
+        (DeepInfra principal → Groq respaldo) cuando OpenAI está caído /
+        rate-limited. Devuelve el dict con 'action_items' o None si ningún
+        proveedor responde.
 
-        Groq no soporta json_schema strict, así que usamos json_object y
-        pedimos el esquema en el prompt. El parser downstream ya es
-        tolerante a varias formas del payload."""
-        api_key = clave_groq(tenant_id)
-        if not api_key:
-            logger.warning("Sin llave de Groq — no hay respaldo de tareas.")
+        Se piden JSON por `response_format: json_object` + esquema en el
+        prompt (strict json_schema no es compatible con DeepInfra). El
+        parser downstream ya tolera varias formas del payload."""
+        if not (clave_deepinfra(tenant_id) or clave_groq(tenant_id)):
+            logger.warning("Sin llave de DeepInfra ni Groq — no hay respaldo de tareas.")
             return None
-        groq_url = "https://api.groq.com/openai/v1/chat/completions"
-        groq_prompt = (
+        prompt_con_esquema = (
             prompt
             + "\n\nDevuelve EXCLUSIVAMENTE un objeto JSON válido con la forma "
             '{"action_items": [{"title": "...", "description": "...", '
@@ -431,27 +431,25 @@ class OpenAIService:
             "model": _modelos.MODELO_PRINCIPAL,
             "messages": [
                 {"role": "system", "content": "Eres un extractor de tareas. Respondes SOLO JSON."},
-                {"role": "user", "content": groq_prompt},
+                {"role": "user", "content": prompt_con_esquema},
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
             "max_tokens": 8000,
         }
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
         for attempt in range(3):
             try:
-                r = await client.post(groq_url, json=body, headers=headers)
+                r = await llm_client.chat_completion(body, tenant_id, timeout=90.0)
             except httpx.HTTPError as net_err:
-                logger.warning("Groq fallback red/timeout intento %s: %s", attempt + 1, net_err)
+                logger.warning("LLM fallback red/timeout intento %s: %s", attempt + 1, net_err)
                 continue
+            except llm_client.LLMSinClaveError:
+                return None
             if r.status_code == 429 and attempt < 2:
                 await asyncio.sleep(2 + attempt * 2)
                 continue
             if r.status_code != 200:
-                logger.warning("Groq fallback error %s: %s", r.status_code, r.text[:300])
+                logger.warning("LLM fallback error %s: %s", r.status_code, r.text[:300])
                 return None
             try:
                 content = r.json()["choices"][0]["message"]["content"]
@@ -461,10 +459,10 @@ class OpenAIService:
                     items = items.get("items") or items.get("value") or []
                 if not isinstance(items, list):
                     items = []
-                logger.info("Groq fallback OK: %s tareas extraídas.", len(items))
+                logger.info("LLM fallback OK: %s tareas extraídas.", len(items))
                 return {"action_items": items}
             except Exception:
-                logger.exception("Groq fallback: JSON inválido")
+                logger.exception("LLM fallback: JSON inválido")
                 return None
         return None
 

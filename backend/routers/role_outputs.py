@@ -26,9 +26,9 @@ from routers.auth import get_current_user
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Outputs role-específicos"])
 
-from services.llm_keys import clave_groq
+from services import llm_client
+from services.llm_client import LLMSinClaveError
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 
 
@@ -100,26 +100,17 @@ async def generate_output(
         .replace("{{contacts}}", "")
     )
 
-    # Selección de LLM
-    if provider == "groq":
-        if not clave_groq(current_user.tenant_id):
-            raise HTTPException(
-                503,
-                "Sin llave de Groq. Un administrador la pone en "
-                "Configuración → Integraciones → Motor de IA.",
-            )
-        url = GROQ_URL
-        from services.groq_models import MODELO_PRINCIPAL
-        model = MODELO_PRINCIPAL
-        headers = {"Authorization": f"Bearer {clave_groq(current_user.tenant_id)}",
-                   "Content-Type": "application/json"}
-    else:
+    # Selección de LLM. "groq" como valor histórico del query param significa
+    # "el motor propio de IA" — ahora atiende DeepInfra con Groq de respaldo.
+    usa_openai = (provider == "openai")
+    if usa_openai:
         if not settings.openai_api_key:
             raise HTTPException(503, "OPENAI_API_KEY no configurado.")
-        url = OPENAI_URL
+        from services.groq_models import MODELO_PRINCIPAL  # noqa: F401 — se usa modelo gpt-4o
         model = "gpt-4o"
-        headers = {"Authorization": f"Bearer {settings.openai_api_key}",
-                   "Content-Type": "application/json"}
+    else:
+        from services.groq_models import MODELO_PRINCIPAL
+        model = MODELO_PRINCIPAL
 
     payload = {
         "model": model,
@@ -130,19 +121,32 @@ async def generate_output(
         "temperature": 0.3,
     }
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        r = await client.post(url, json=payload, headers=headers)
-        r.raise_for_status()
-        body_json = r.json()
-        usage = body_json.get("usage") or {}
-        if usage:
-            logger.info(
-                "%s_TOKENS_USED model=%s prompt=%s completion=%s [generate_output template=%s]",
-                provider.upper(), model,
-                usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                tpl.name,
-            )
-        content = body_json["choices"][0]["message"]["content"].strip()
+    if usa_openai:
+        headers = {"Authorization": f"Bearer {settings.openai_api_key}",
+                   "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.post(OPENAI_URL, json=payload, headers=headers)
+    else:
+        try:
+            r = await llm_client.chat_completion(payload, current_user.tenant_id, timeout=120.0)
+        except LLMSinClaveError as exc:
+            raise HTTPException(
+                503,
+                "Sin llave de IA. Un administrador la pone en "
+                "Configuración → Integraciones → Motor de IA.",
+            ) from exc
+
+    r.raise_for_status()
+    body_json = r.json()
+    usage = body_json.get("usage") or {}
+    if usage:
+        logger.info(
+            "%s_TOKENS_USED model=%s prompt=%s completion=%s [generate_output template=%s]",
+            provider.upper(), model,
+            usage.get("prompt_tokens"), usage.get("completion_tokens"),
+            tpl.name,
+        )
+    content = body_json["choices"][0]["message"]["content"].strip()
 
     out = SessionOutput(
         session_id=session_id,

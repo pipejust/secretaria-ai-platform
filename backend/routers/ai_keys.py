@@ -59,6 +59,12 @@ def guardar(
     return llm_keys.guardar(db, admin.tenant_id, proveedor, cuerpo.api_key)
 
 
+_URL_PROVEEDOR = {
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "deepinfra": "https://api.deepinfra.com/v1/openai/chat/completions",
+}
+
+
 @router.post("/proveedores/{proveedor}/comprobar")
 async def comprobar(
     proveedor: str,
@@ -77,10 +83,15 @@ async def comprobar(
     if not llave:
         return {"ok": False, "detalle": "No hay ninguna llave configurada."}
 
+    url = _URL_PROVEEDOR.get(proveedor)
+    if url is None:
+        return {"ok": False, "detalle": f"Proveedor sin URL conocida: {proveedor}"}
+    etiqueta = llm_keys.PROVEEDORES[proveedor]["etiqueta"]
+
     try:
         async with httpx.AsyncClient(timeout=20.0) as cli:
             r = await cli.post(
-                "https://api.groq.com/openai/v1/chat/completions",
+                url,
                 headers={"Authorization": f"Bearer {llave}",
                          "Content-Type": "application/json"},
                 json={"model": MODELO_PRINCIPAL,
@@ -88,14 +99,14 @@ async def comprobar(
                       "max_tokens": 1},
             )
     except httpx.HTTPError as exc:
-        return {"ok": False, "detalle": f"No se pudo hablar con Groq: {exc}"}
+        return {"ok": False, "detalle": f"No se pudo hablar con {etiqueta}: {exc}"}
 
     if r.status_code < 400:
         return {"ok": True, "detalle": f"La llave funciona. Modelo en uso: {MODELO_PRINCIPAL}."}
     if r.status_code in (401, 403):
-        return {"ok": False, "detalle": "Groq rechazó la llave: no es válida o fue revocada."}
+        return {"ok": False, "detalle": f"{etiqueta} rechazó la llave: no es válida o fue revocada."}
     if r.status_code == 429:
         # La llave es buena; lo que se agotó es la cuota. Decir «llave
         # inválida» aquí mandaría a cambiar lo que no está roto.
         return {"ok": True, "detalle": "La llave es válida, pero la cuota está agotada ahora mismo."}
-    return {"ok": False, "detalle": f"Groq respondió {r.status_code}: {r.text[:200]}"}
+    return {"ok": False, "detalle": f"{etiqueta} respondió {r.status_code}: {r.text[:200]}"}
