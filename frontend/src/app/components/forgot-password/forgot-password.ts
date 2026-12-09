@@ -89,7 +89,7 @@ export class ForgotPassword implements OnInit {
                     this.ts?.reset();
                     this.turnstileToken = '';
                     const code = err?.error?.detail?.error_code;
-                    if (code === 'turnstile_required' || code === 'turnstile_failed' || code === 'turnstile_action_mismatch') {
+                    if (typeof code === 'string' && code.startsWith('turnstile_')) {
                         this.errorMessage = 'La verificación de seguridad no pasó. Inténtalo de nuevo.';
                     } else if (err.status === 404) {
                         this.errorMessage = `La empresa "${this.tenantSlug}" no existe o está inactiva.`;

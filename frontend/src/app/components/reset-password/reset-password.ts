@@ -123,7 +123,7 @@ export class ResetPassword implements OnInit {
                     this.ts?.reset();
                     this.turnstileToken = '';
                     const code = err?.error?.detail?.error_code;
-                    if (code === 'turnstile_required' || code === 'turnstile_failed' || code === 'turnstile_action_mismatch') {
+                    if (typeof code === 'string' && code.startsWith('turnstile_')) {
                         this.errorMessage = this.translate.instant('reset_password.errors.turnstile_failed');
                     } else {
                         this.errorMessage =
