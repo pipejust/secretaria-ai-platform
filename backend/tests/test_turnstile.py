@@ -95,6 +95,26 @@ async def test_hostname_no_permitido_en_prod_rechaza(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host", [
+    "acten.app",
+    "admin.acten.app",
+    "acten.softnexus.io",
+    "admin.acten.softnexus.io",
+])
+async def test_hostnames_permitidos_en_prod(monkeypatch, host):
+    """Admin y app principal, en cada dominio base, deben pasar el check."""
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "x")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+
+    async def fake(token, secret, ip):
+        return {"success": True, "action": "login", "hostname": host}
+    monkeypatch.setattr(ts, "_siteverify", fake)
+    req = _FakeReq(headers={"cf-turnstile-token": "tok"})
+    # No levanta.
+    await ts.verificar_turnstile(req, ts.ACTION_LOGIN)
+
+
+@pytest.mark.asyncio
 async def test_hostname_no_se_valida_fuera_de_prod(monkeypatch):
     monkeypatch.setenv("TURNSTILE_SECRET_KEY", "x")
     monkeypatch.setenv("ENVIRONMENT", "development")

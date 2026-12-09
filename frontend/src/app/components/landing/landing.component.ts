@@ -359,7 +359,7 @@ export class LandingComponent implements OnInit {
             const status = err?.status;
             const detail = err?.error?.detail;
             const tsCode = typeof detail === 'object' ? detail?.error_code : null;
-            if (tsCode === 'turnstile_required' || tsCode === 'turnstile_failed' || tsCode === 'turnstile_action_mismatch') {
+            if (typeof tsCode === 'string' && tsCode.startsWith('turnstile_')) {
                 this.tsContact?.reset();
                 this.contactTurnstileToken = '';
                 this.contactError = this.translate.instant('landing.contact_errors.turnstile_failed');

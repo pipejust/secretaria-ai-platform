@@ -147,7 +147,7 @@ export class LoginComponent implements OnInit {
                 this.tsLogin?.reset();
                 this.turnstileToken = '';
                 const code = err?.error?.detail?.error_code;
-                if (code === 'turnstile_required' || code === 'turnstile_failed' || code === 'turnstile_action_mismatch') {
+                if (typeof code === 'string' && code.startsWith('turnstile_')) {
                     this.errorMessage = this.translate.instant('login.errors.turnstile_failed');
                 } else if (err.status === 401) {
                     this.errorMessage = this.translate.instant('login.errors.invalid_credentials');
@@ -186,7 +186,7 @@ export class LoginComponent implements OnInit {
                 this.ts2fa?.reset();
                 this.turnstile2faToken = '';
                 const code = err?.error?.detail?.error_code;
-                if (code === 'turnstile_required' || code === 'turnstile_failed' || code === 'turnstile_action_mismatch') {
+                if (typeof code === 'string' && code.startsWith('turnstile_')) {
                     this.errorMessage = this.translate.instant('login.errors.turnstile_failed');
                 } else {
                     this.errorMessage = err?.error?.detail
